@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#111111">
+<title>CragCam</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <video id="cam" playsinline muted autoplay></video>
+
+  <!-- Start screen: iOS needs a tap before camera + compass can be used -->
+  <section id="start" class="screen">
+    <h1>CragCam</h1>
+    <p class="sub" id="areaName">Loading…</p>
+    <p>Point your phone at the wall and CragCam labels the routes in front of you.</p>
+    <button id="startBtn" class="primary" disabled>Start camera</button>
+    <p class="fine">Uses your camera, location and compass. Nothing leaves your phone.<br>Route data: OpenBeta (CC BY-SA 4.0).</p>
+  </section>
+
+  <!-- Live view -->
+  <section id="live" hidden>
+    <div id="labels"></div>
+    <div id="crosshair"></div>
+
+    <header id="hud">
+      <div><span id="hdg">---°</span> <span id="gps" class="muted">GPS…</span></div>
+      <button id="menuBtn" class="ghost" aria-label="Settings">⋯</button>
+    </header>
+
+    <div id="banner" hidden></div>
+
+    <footer id="card">
+      <div id="cardBody">
+        <div id="rName">Calibrate to begin</div>
+        <div id="rMeta" class="muted">Aim the crosshair at a route you know, then tap “This is…”</div>
+      </div>
+      <div class="row">
+        <button id="fixBtn" class="primary">This is…</button>
+        <a id="mpBtn" class="btn" target="_blank" rel="noopener" hidden>Mountain Project</a>
+        <button id="snapBtn" class="btn" hidden>Save photo</button>
+      </div>
+    </footer>
+  </section>
+
+  <!-- Route picker -->
+  <section id="picker" class="sheet" hidden>
+    <div class="sheetHead">
+      <input id="search" type="search" placeholder="Which route is under the crosshair?" autocomplete="off">
+      <button id="pickClose" class="ghost">Cancel</button>
+    </div>
+    <ol id="routeList"></ol>
+  </section>
+
+  <!-- Settings -->
+  <section id="settings" class="sheet" hidden>
+    <div class="sheetHead"><h2>Settings</h2><button id="setClose" class="ghost">Done</button></div>
+    <label>Camera field of view: <b id="fovVal"></b>°
+      <input id="fov" type="range" min="35" max="80" step="1"></label>
+    <label>Route spacing with one anchor: <b id="spVal"></b>° per route
+      <input id="spacing" type="range" min="0.1" max="3" step="0.1"></label>
+    <p class="muted" id="calInfo"></p>
+    <button id="resetCal" class="btn">Reset calibration</button>
+    <p class="muted" id="photoInfo"></p>
+    <button id="exportPhotos" class="btn">Download saved photos</button>
+    <p class="fine">Desktop testing: use ← → keys or drag to turn.</p>
+  </section>
+
+  <canvas id="grab" hidden></canvas>
+  <script src="app.js"></script>
+</body>
+</html>

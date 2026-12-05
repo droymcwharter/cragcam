@@ -1,0 +1,11 @@
+{
+  "name": "CragCam",
+  "short_name": "CragCam",
+  "description": "Point your phone at a cliff and see which climbing route you're looking at.",
+  "start_url": "./",
+  "display": "fullscreen",
+  "orientation": "portrait",
+  "background_color": "#111111",
+  "theme_color": "#111111",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}
