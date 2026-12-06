@@ -9,69 +9,97 @@
 <title>CragCam</title>
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon.svg">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <video id="cam" playsinline muted autoplay></video>
 
-  <!-- Start screen: iOS needs a tap before camera + compass can be used -->
+  <!-- Start screen -->
   <section id="start" class="screen">
     <h1>CragCam</h1>
     <p class="sub" id="areaName">Loading…</p>
-    <p>Point your phone at the wall and CragCam labels the routes in front of you.</p>
-    <button id="startBtn" class="primary" disabled>Start camera</button>
-    <p class="fine">Uses your camera, location and compass. Nothing leaves your phone.<br>Route data: OpenBeta (CC BY-SA 4.0).</p>
+    <p>Point your phone at the wall to see which route you're looking at.</p>
+    <div class="safety">
+      <b>CragCam can be wrong.</b> Route data can contain mistakes, and phone sensors drift.
+      Before you climb, confirm the route with a guidebook, the bolt line, the anchors and the start.
+      Never rely on this app alone.
+    </div>
+    <button id="startBtn" class="primary" disabled>I understand, start</button>
+    <p class="fine">Uses your camera and motion sensors; location is used only to check you're at the crag. Nothing leaves your phone.<br>Route data: OpenBeta (CC BY-SA 4.0).</p>
   </section>
 
   <!-- Live view -->
   <section id="live" hidden>
+    <canvas id="overlay"></canvas>
     <div id="labels"></div>
     <div id="crosshair"></div>
 
     <header id="hud">
       <div><span id="hdg">---°</span> <span id="gps" class="muted">GPS…</span></div>
-      <button id="menuBtn" class="ghost" aria-label="Settings">⋯</button>
+      <div><span id="mstat" class="muted"></span> <button id="menuBtn" class="ghost" aria-label="Settings">⋯</button></div>
     </header>
 
     <div id="banner" hidden></div>
 
     <footer id="card">
-      <div id="cardBody">
-        <div id="rName">Calibrate to begin</div>
-        <div id="rMeta" class="muted">Aim the crosshair at a route you know, then tap “This is…”</div>
-      </div>
+      <div id="pill" class="pill none">NOT CALIBRATED</div>
+      <div id="rName">Tag a route to begin</div>
+      <div id="rMeta" class="muted">Aim the crosshair at a route you know for certain, then tap “Tag route”.</div>
+      <ul id="notes"></ul>
       <div class="row">
-        <button id="fixBtn" class="primary">This is…</button>
+        <button id="tagBtn" class="primary">Tag route</button>
         <a id="mpBtn" class="btn" target="_blank" rel="noopener" hidden>Mountain Project</a>
-        <button id="snapBtn" class="btn" hidden>Save photo</button>
+        <button id="topoBtn" class="btn">Make topo</button>
       </div>
+      <div class="fine center">Always confirm with a guidebook, the bolt line and the start before climbing.</div>
     </footer>
   </section>
 
   <!-- Route picker -->
   <section id="picker" class="sheet" hidden>
     <div class="sheetHead">
-      <input id="search" type="search" placeholder="Which route is under the crosshair?" autocomplete="off">
+      <input id="search" type="search" placeholder="Search routes" autocomplete="off">
       <button id="pickClose" class="ghost">Cancel</button>
     </div>
+    <p id="pickTitle" class="muted"></p>
     <ol id="routeList"></ol>
+  </section>
+
+  <!-- Topo editor -->
+  <section id="editor" class="sheet" hidden>
+    <div class="sheetHead">
+      <input name="topoName" placeholder="Name this topo (optional)" autocomplete="off">
+      <button data-act="cancel" class="ghost">Cancel</button>
+    </div>
+    <p class="edStatus muted"></p>
+    <canvas></canvas>
+    <div class="row">
+      <button data-act="route" class="primary">Pick route</button>
+      <button data-act="undo" class="btn">Undo</button>
+      <button data-act="done" class="btn">Done line</button>
+      <button data-act="save" class="btn">Save</button>
+    </div>
   </section>
 
   <!-- Settings -->
   <section id="settings" class="sheet" hidden>
     <div class="sheetHead"><h2>Settings</h2><button id="setClose" class="ghost">Done</button></div>
-    <label>Camera field of view: <b id="fovVal"></b>°
-      <input id="fov" type="range" min="35" max="80" step="1"></label>
-    <label>Route spacing with one anchor: <b id="spVal"></b>° per route
-      <input id="spacing" type="range" min="0.1" max="3" step="0.1"></label>
+
+    <h3>Topo photos (most accurate)</h3>
+    <p class="muted">Take a photo of a wall section with “Make topo” and draw the route lines on it. CragCam then recognises that wall in the camera and puts the lines on the rock.</p>
+    <p id="matchInfo" class="muted"></p>
+    <ul id="topoList" class="list"></ul>
+    <label class="btn filebtn">Import topo file<input id="importTopo" type="file" accept=".json,application/json" hidden></label>
+
+    <h3>Sensor calibration</h3>
     <p class="muted" id="calInfo"></p>
     <button id="resetCal" class="btn">Reset calibration</button>
-    <p class="muted" id="photoInfo"></p>
-    <button id="exportPhotos" class="btn">Download saved photos</button>
+    <label>Camera field of view: <b id="fovVal"></b>°
+      <input id="fov" type="range" min="35" max="80" step="1"></label>
     <p class="fine">Desktop testing: use ← → keys or drag to turn.</p>
   </section>
 
-  <canvas id="grab" hidden></canvas>
-  <script src="app.js"></script>
+  <script type="module" src="app.js"></script>
 </body>
 </html>

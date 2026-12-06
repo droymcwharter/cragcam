@@ -1,128 +1,217 @@
-// CragCam: label the climbing routes in front of you using compass + GPS.
-// GPS only knows which crag you're at; route positions come from the left-to-right
-// route order plus a quick calibration ("this is route X") made where you stand.
-'use strict';
+// CragCam: which climbing route am I looking at?
+//
+// Two ways to answer, most accurate first:
+//  1. Topo match: a saved photo of this wall with route lines drawn on it is found in
+//     the live camera image (feature matching), and the lines are drawn on the rock.
+//  2. Sensors: gyroscope direction + routes you've tagged. Good for "roughly where",
+//     and it only names one route when its uncertainty allows.
+// When the two disagree, or neither is sure, the app says so instead of guessing.
+
+import { sense, startSensors, setSimulated, diff } from './js/sense.js';
+import { Calibration, judge, distM } from './js/calib.js';
+import { listTopos, deleteTopo, exportTopo, importTopo, TopoEditor, drawLine } from './js/topo.js';
+import { Matcher } from './js/match.js';
 
 const $ = (id) => document.getElementById(id);
-const STORE = 'cragcam.v1';
-const MOVE_WARN_M = 60; // warn if you walked this far from where you calibrated
-
-const state = {
-  area: null,
-  routes: [],
-  heading: null,        // smoothed compass heading, degrees 0-360
-  simulated: false,     // true when no compass (desktop testing)
-  pos: null,            // {lat, lng, acc}
-  current: null,        // route under the crosshair
-  settings: { fov: 50, spacing: 0.6 },
-  anchors: [],          // [{lr, heading, lat, lng}] at most 2
-  els: [],              // label elements, one per route
-};
-
-// ---------- helpers ----------
-const norm = (d) => ((d % 360) + 360) % 360;
-const diff = (a, b) => ((a - b + 540) % 360) - 180; // signed a-b in [-180,180)
-function distM(a, b) {
-  const R = 6371000, r = Math.PI / 180;
-  const dLat = (b.lat - a.lat) * r, dLng = (b.lng - a.lng) * r;
-  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin(dLng / 2) ** 2;
-  return 2 * R * Math.asin(Math.sqrt(h));
-}
-const mpUrl = (r) => 'https://www.mountainproject.com/search?q=' + encodeURIComponent(r.name + ' ' + state.area.name);
+const STORE = 'cragcam.v2';
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
+const app = {
+  area: null,
+  routes: [],
+  byLr: new Map(),
+  pos: null,
+  settings: { fov: 50 },
+  calib: new Calibration(),
+  topos: [],
+  matcher: new Matcher(),
+  lastMatch: null,  // last accepted worker result
+  hist: [],         // ids (or null) of the last few match results
+  verdict: null,
+  els: [],
+};
+window.cragcam = app; // handy for debugging in the console
+
+// ---------- persistence ----------
 function save() {
-  localStorage.setItem(STORE, JSON.stringify({ settings: state.settings, anchors: state.anchors }));
+  localStorage.setItem(STORE, JSON.stringify({ settings: app.settings, calib: app.calib.toJSON() }));
 }
-function load() {
-  try {
-    const s = JSON.parse(localStorage.getItem(STORE) || '{}');
-    Object.assign(state.settings, s.settings || {});
-    state.anchors = s.anchors || [];
-  } catch { /* ignore */ }
+function loadSaved() {
+  try { return JSON.parse(localStorage.getItem(STORE) || '{}'); } catch { return {}; }
 }
 
-// ---------- calibration model ----------
-// Compass bearing (from where you stand) of a route, given its left-to-right index.
-function bearingOf(lr) {
-  const a = state.anchors;
-  if (a.length === 0) return null;
-  if (a.length === 1) return norm(a[0].heading + (lr - a[0].lr) * state.settings.spacing);
-  const [p, q] = a[0].lr < a[1].lr ? a : [a[1], a[0]];
-  const perRoute = diff(q.heading, p.heading) / (q.lr - p.lr);
-  return norm(p.heading + (lr - p.lr) * perRoute);
-}
-
-function addAnchor(route) {
-  if (state.heading == null) return;
-  const anchor = { lr: route.lr, heading: state.heading, lat: state.pos?.lat, lng: state.pos?.lng };
-  const a = state.anchors.filter((x) => x.lr !== route.lr);
-  if (a.length < 2) a.push(anchor);
-  else {
-    // replace the anchor closer to this route so the two stay spread apart
-    const i = Math.abs(a[0].lr - route.lr) < Math.abs(a[1].lr - route.lr) ? 0 : 1;
-    a[i] = anchor;
-  }
-  state.anchors = a;
-  save();
-}
-
-// ---------- sensors ----------
-let sx = 0, sy = 0; // smoothed heading vector
-function feedHeading(h) {
-  const r = (h * Math.PI) / 180, k = 0.2;
-  if (state.heading == null) { sx = Math.cos(r); sy = Math.sin(r); }
-  else { sx += (Math.cos(r) - sx) * k; sy += (Math.sin(r) - sy) * k; }
-  state.heading = norm((Math.atan2(sy, sx) * 180) / Math.PI);
-}
-
-function onOrient(e) {
-  let h = null;
-  if (typeof e.webkitCompassHeading === 'number') h = e.webkitCompassHeading; // iPhone
-  else if (e.absolute && e.alpha != null) h = 360 - e.alpha;                    // Android
-  if (h != null && !isNaN(h)) { state.simulated = false; feedHeading(h); }
-}
-
-async function startSensors() {
-  // iPhone: must ask inside the tap handler
-  if (typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission) {
-    try {
-      const res = await DeviceOrientationEvent.requestPermission();
-      if (res !== 'granted') banner('Compass access was denied. In Settings › Safari, allow Motion & Orientation Access, then reload.');
-    } catch (err) { banner('Compass permission failed: ' + err.message); }
-  }
-  window.addEventListener('deviceorientationabsolute', onOrient, true);
-  window.addEventListener('deviceorientation', onOrient, true);
-
-  if ('geolocation' in navigator) {
-    navigator.geolocation.watchPosition(
-      (p) => { state.pos = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy }; },
-      () => { $('gps').textContent = 'no GPS'; },
-      { enableHighAccuracy: true, maximumAge: 5000 }
-    );
-  }
-
-  // No compass after 1.5 s (desktop) → simulated heading you can turn with keys/drag
-  setTimeout(() => {
-    if (state.heading == null) { state.simulated = true; state.heading = 90; sx = 0; sy = 1; }
-  }, 1500);
-}
-
+// ---------- camera ----------
 async function startCamera() {
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 } }, audio: false,
+    $('cam').srcObject = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false,
     });
-    $('cam').srcObject = stream;
   } catch (err) {
-    banner('Camera unavailable (' + err.name + '). Labels still work without it.');
+    banner('Camera unavailable (' + err.name + '). Sensor mode still works; topo matching needs the camera.');
   }
 }
 
-// ---------- labels ----------
+// video pixel → screen pixel (the video is shown with object-fit: cover)
+function videoToScreen(x, y) {
+  const v = $('cam'), W = innerWidth, H = innerHeight;
+  const s = Math.max(W / v.videoWidth, H / v.videoHeight);
+  return [x * s + (W - v.videoWidth * s) / 2, y * s + (H - v.videoHeight * s) / 2];
+}
+const crosshair = () => [innerWidth / 2, innerHeight * 0.45];
+const pxPerDeg = () => innerWidth / app.settings.fov;
+
+// ---------- topo matching ----------
+const ACCEPT_INLIERS = 25, ACCEPT_RATIO = 0.3, MAX_AGE_MS = 800;
+
+function candidateTopos() {
+  const near = app.topos.filter((t) => !app.pos || t.lat == null || distM(app.pos, t) < 500);
+  const locked = lockedId();
+  const ids = near.map((t) => t.id);
+  if (locked) return [locked];
+  // rotate through nearby topos a few at a time
+  app.rot = ((app.rot || 0) + 1) % Math.max(1, ids.length);
+  return ids.length <= 3 ? ids : [...ids.slice(app.rot), ...ids.slice(0, app.rot)].slice(0, 3);
+}
+
+function lockedId() {
+  const h = app.hist.slice(-3);
+  const counts = {};
+  h.forEach((id) => id && (counts[id] = (counts[id] || 0) + 1));
+  const id = Object.keys(counts).find((k) => counts[k] >= 2);
+  return id || null;
+}
+
+app.matcher.onResult = (r) => {
+  const ok = r.H && r.inliers >= ACCEPT_INLIERS && r.inliers / r.good >= ACCEPT_RATIO;
+  app.hist.push(ok ? r.id : null);
+  if (app.hist.length > 6) app.hist.shift();
+  if (ok) app.lastMatch = r;
+  app.matchDebug = r;
+};
+app.matcher.onState = () => updateMatchInfo();
+
+function topoVerdict() {
+  const m = app.lastMatch, id = lockedId();
+  if (!m || !id || m.id !== id) return null;
+  const topo = app.topos.find((t) => t.id === id);
+  if (!topo) return null;
+  const age = performance.now() - m.t;
+  const turned = m.az != null && sense.az != null ? diff(sense.az, m.az) : 0;
+  const shiftX = -turned * pxPerDeg(); // compensate small turns since the frame was grabbed
+
+  const map = ([nx, ny]) => {
+    const x = nx * m.tw, y = ny * m.th, H = m.H;
+    const w = H[6] * x + H[7] * y + H[8];
+    const fx = (H[0] * x + H[1] * y + H[2]) / w, fy = (H[3] * x + H[4] * y + H[5]) / w;
+    const [sx, sy] = videoToScreen(fx / m.frameScale, fy / m.frameScale);
+    return [sx + shiftX, sy];
+  };
+  const lines = topo.routes.map((r) => ({ r, pts: r.pts.map(map) }));
+  const quad = [[0, 0], [1, 0], [1, 1], [0, 1]].map(map);
+  const [cx, cy] = crosshair();
+  const ranked = lines.map((l) => ({ ...l, d: distToLine(cx, cy, l.pts) })).sort((a, b) => a.d - b.d);
+
+  const notes = [];
+  let level = 'matched';
+  if (age > MAX_AGE_MS || Math.abs(turned) > 1 || sense.jitter > 1) { level = 'uncertain'; notes.push('Hold steady for a moment.'); }
+  if (!inside(cx, cy, quad)) { level = 'uncertain'; notes.push('Crosshair is outside the topo photo’s area.'); }
+  const [a, b] = ranked;
+  if (!a || a.d > 80 || (b && a.d > 0.5 * b.d)) {
+    level = 'uncertain';
+    notes.push(b && a.d <= 80 ? 'Crosshair is between two lines: aim right at one.' : 'Aim the crosshair directly at a drawn line.');
+  }
+  if (topo.routes.length < 2 && level === 'matched') {
+    level = 'likely';
+    notes.push('This topo has only one line drawn, so a neighbouring route can’t be ruled out.');
+  }
+  const route = app.byLr.get(a?.r.lr) || null;
+  return {
+    kind: 'topo', level, route, topo, lines, notes,
+    candidates: level === 'uncertain' && a ? [a, b].filter(Boolean).filter((x) => x.d < 120).map((x) => app.byLr.get(x.r.lr)) : [],
+    meta: `${m.inliers} matching points`,
+  };
+}
+
+function distToLine(px, py, pts) {
+  let best = Infinity;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const [ax, ay] = pts[i], [bx, by] = pts[i + 1];
+    const dx = bx - ax, dy = by - ay, L = dx * dx + dy * dy || 1;
+    const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / L));
+    best = Math.min(best, Math.hypot(px - ax - t * dx, py - ay - t * dy));
+  }
+  return pts.length === 1 ? Math.hypot(px - pts[0][0], py - pts[0][1]) : best;
+}
+function inside(x, y, q) {
+  let s = 0;
+  for (let i = 0; i < 4; i++) {
+    const [ax, ay] = q[i], [bx, by] = q[(i + 1) % 4];
+    const c = Math.sign((bx - ax) * (y - ay) - (by - ay) * (x - ax));
+    if (c && s && c !== s) return false;
+    s = c || s;
+  }
+  return true;
+}
+
+// ---------- sensor mode ----------
+function sensorVerdict() {
+  if (sense.az == null || !app.calib.anchors.length) return null;
+  const extra = [];
+  if (sense.steep) extra.push('steep');
+  if (sense.jitter > 1.5) extra.push('shaky');
+  const j = judge(app.calib.locate(sense.az, sense.jitter, app.pos), app.routes, extra);
+  if (!j) return null;
+  const notes = j.flags.map((f) => FLAG_TEXT[f]).filter(Boolean);
+  if (j.offWall) return { kind: 'sensor', level: 'uncertain', route: null, candidates: [], notes: ['Not pointing at the routes you calibrated.', ...notes] };
+  return { kind: 'sensor', level: j.level, route: j.route, candidates: j.candidates, notes, meta: `±${(2 * j.sigma).toFixed(1)} routes` };
+}
+const FLAG_TEXT = {
+  restored: 'Calibration restored after a restart: tag one route you know to line it up.',
+  moved: 'You’ve moved more than 40 m since calibrating: tag routes again from here.',
+  'one-anchor': 'Only one route tagged: tag another well to the left or right.',
+  extrapolated: 'Beyond your tagged routes: tag a route on this side for accuracy.',
+  stale: 'Calibrated over 15 minutes ago: re-tag a route to correct drift.',
+  steep: 'Hold the phone more upright.',
+  shaky: 'Hold steady.',
+};
+
+// ---------- the main loop ----------
+function frame() {
+  requestAnimationFrame(frame);
+  $('hdg').textContent = sense.az == null ? '---°' : Math.round(sense.az) + '°' + (sense.simulated ? ' (sim)' : '');
+  updateGps();
+  if (sense.az == null) return;
+
+  if (app.topos.length) app.matcher.tick($('cam'), candidateTopos(), sense.az);
+
+  const tv = topoVerdict();
+  const sv = sensorVerdict();
+  let v = tv || sv || { kind: 'none', level: 'none' };
+
+  // cross-check: a confident sensor answer that contradicts the photo match is a red flag
+  if (tv && sv && tv.route && sv.level === 'likely' && sv.route && sv.route.lr !== tv.route.lr && tv.level !== 'uncertain') {
+    v = { ...tv, level: 'uncertain', candidates: [tv.route, sv.route], notes: ['Photo match and sensors disagree. Check very carefully, or re-tag.', ...tv.notes] };
+  }
+  app.verdict = v;
+  drawOverlay(tv);
+  drawLabels(!tv);
+  renderCard(v);
+}
+
+function drawOverlay(tv) {
+  const c = $('overlay'), dpr = devicePixelRatio || 1;
+  if (c.width !== innerWidth * dpr || c.height !== innerHeight * dpr) { c.width = innerWidth * dpr; c.height = innerHeight * dpr; }
+  const g = c.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, innerWidth, innerHeight);
+  if (!tv) return;
+  const hot = tv.level !== 'uncertain' ? tv.route : null;
+  for (const l of tv.lines) drawLine(g, l.pts, l.r.name + ' ' + (app.byLr.get(l.r.lr)?.grade || ''), hot && l.r.lr === hot.lr, hot && l.r.lr !== hot.lr ? 0.7 : 1);
+}
+
 function buildLabels() {
   const box = $('labels');
-  state.els = state.routes.map((r) => {
+  app.els = app.routes.map((r) => {
     const el = document.createElement('div');
     el.className = 'lbl';
     el.innerHTML = esc(r.name) + '<b>' + esc(r.grade || '') + '</b>';
@@ -132,178 +221,159 @@ function buildLabels() {
   });
 }
 
-function frame() {
-  requestAnimationFrame(frame);
-  const h = state.heading;
-  $('hdg').textContent = h == null ? '---°' : Math.round(h) + '°' + (state.simulated ? ' (sim)' : '');
-  updateGps();
-  if (h == null) return;
-
-  const W = innerWidth, H = innerHeight;
-  const pxPerDeg = W / state.settings.fov;
-  const cy = H * 0.45;
-  const rows = [cy - 85, cy - 130, cy - 175, cy - 220]; // label rows above the crosshair
-
-  // routes in view, nearest the crosshair first
+function drawLabels(show) {
+  const v = app.verdict, W = innerWidth, cy = crosshair()[1];
+  const rows = [cy - 85, cy - 130, cy - 175, cy - 220];
+  app.els.forEach((el) => (el.hidden = true));
+  if (!show || !app.calib.anchors.length) return;
   const inView = [];
-  state.routes.forEach((r, i) => {
-    state.els[i].hidden = true;
-    const b = bearingOf(r.lr);
-    if (b == null) return;
-    const off = diff(b, h);
-    if (Math.abs(off) <= state.settings.fov / 2 + 4) inView.push({ r, i, off });
+  app.routes.forEach((r, i) => {
+    const off = diff(app.calib.bearingOf(r.lr), sense.az);
+    if (Math.abs(off) <= app.settings.fov / 2 + 4) inView.push({ r, i, off });
   });
   inView.sort((a, b) => Math.abs(a.off) - Math.abs(b.off));
-
-  // only treat as "under the crosshair" if within ~ one route's width
-  const tol = Math.max(1.5, Math.abs(perRouteDeg()) * 0.75);
-  const best = inView[0] && Math.abs(inView[0].off) <= tol ? inView[0].r : null;
-  if (best !== state.current) setCurrent(best);
-
-  // place labels greedily: nearest first, skip any that would overlap others in every row
   const taken = rows.map(() => []);
+  const sure = v && v.level === 'likely' ? v.route : null;
+  const cands = new Set((v?.candidates || []).map((r) => r.lr));
   for (const { r, i, off } of inView) {
-    const el = state.els[i];
-    const w = (el._w ||= measure(el)) + 8;
-    const x = W / 2 + off * pxPerDeg;
-    const lo = x - w / 2, hi = x + w / 2;
-    if (r === best) { place(el, x, cy - 40); continue; }
-    const row = taken.findIndex((spans) => spans.every(([a, b]) => hi < a || lo > b));
-    if (row < 0) continue;
-    taken[row].push([lo, hi]);
-    place(el, x, rows[row]);
+    const el = app.els[i];
+    el.classList.toggle('on', !!sure && r.lr === sure.lr);
+    el.classList.toggle('dim', app.calib.anchors.length < 2 || !app.calib.verified);
+    const w = (el._w ||= measure(el)) + 8, x = W / 2 + off * pxPerDeg();
+    if (sure && r.lr === sure.lr) { place(el, x, cy - 40); continue; }
+    const row = taken.findIndex((sp) => sp.every(([a, b]) => x + w / 2 < a || x - w / 2 > b));
+    if (row < 0 && !cands.has(r.lr)) continue;
+    const rr = row < 0 ? 0 : row;
+    taken[rr].push([x - w / 2, x + w / 2]);
+    place(el, x, rows[rr]);
   }
 }
-function place(el, x, y) {
-  el.hidden = false;
-  el.style.transform = `translate(${x}px, ${y}px) translate(-50%, -100%)`;
-}
-function measure(el) {
-  el.hidden = false;
-  const w = el.offsetWidth;
-  el.hidden = true;
-  return w;
-}
+function place(el, x, y) { el.hidden = false; el.style.transform = `translate(${x}px, ${y}px) translate(-50%, -100%)`; }
+function measure(el) { el.hidden = false; const w = el.offsetWidth; el.hidden = true; return w; }
 
-function perRouteDeg() {
-  const a = state.anchors;
-  if (a.length === 2) return diff(a[1].heading, a[0].heading) / (a[1].lr - a[0].lr);
-  return state.settings.spacing;
-}
-
-function setCurrent(r) {
-  if (state.current) state.els[state.routes.indexOf(state.current)].classList.remove('on');
-  state.current = r;
-  const cal = state.anchors.length;
-  if (r) {
-    state.els[state.routes.indexOf(r)].classList.add('on');
-    $('rName').textContent = r.name;
-    $('rMeta').textContent = [r.grade, r.type, '#' + (r.lr + 1) + ' from left',
-      cal === 1 ? 'rough (1 anchor)' : ''].filter(Boolean).join(' · ');
-    $('mpBtn').href = mpUrl(r);
-    $('mpBtn').hidden = false;
-    $('snapBtn').hidden = false;
-    $('fixBtn').textContent = 'Wrong route?';
+let lastCard = '';
+function renderCard(v) {
+  const pill = { matched: 'MATCHED TO TOPO PHOTO', likely: v.kind === 'topo' ? 'LIKELY · TOPO PHOTO' : 'LIKELY · SENSORS ONLY', uncertain: 'NOT SURE', none: 'NOT CALIBRATED' }[v.level];
+  let name, meta = '';
+  if (v.level === 'none') {
+    name = 'Tag a route to begin';
+    meta = 'Aim the crosshair at a route you know for certain, then tap “Tag route”. Or use a topo photo (settings).';
+  } else if (v.level === 'uncertain') {
+    const c = v.candidates || [];
+    name = c.length === 0 ? 'No route identified' : c.length <= 3 ? c.map((r) => r.name).join(' or ') : `One of ${c.length} routes: ${c[0].name} … ${c[c.length - 1].name}`;
+    meta = c.length ? c.map((r) => `${r.name} ${r.grade || ''}`).slice(0, 4).join(' · ') : '';
   } else {
-    $('rName').textContent = cal ? 'Aim at a route' : 'Calibrate to begin';
-    $('rMeta').textContent = cal
-      ? (cal === 1 ? 'Tip: tap “This is…” on a second route far away for accuracy.' : 'No route under the crosshair.')
-      : 'Aim the crosshair at a route you know, then tap “This is…”';
-    $('mpBtn').hidden = true;
-    $('snapBtn').hidden = true;
-    $('fixBtn').textContent = 'This is…';
+    const r = v.route;
+    name = r.name;
+    meta = [r.grade, r.type, '#' + (r.lr + 1) + ' from left', v.meta].filter(Boolean).join(' · ');
   }
+  const single = v.level === 'matched' || v.level === 'likely' ? v.route : null;
+  const key = [v.level, name, meta, (v.notes || []).join('|'), single?.lr].join('§');
+  if (key === lastCard) return;
+  lastCard = key;
+  $('pill').className = 'pill ' + v.level;
+  $('pill').textContent = pill;
+  $('rName').textContent = name;
+  $('rName').classList.toggle('multi', v.level === 'uncertain');
+  $('rMeta').textContent = meta;
+  $('notes').innerHTML = (v.notes || []).map((n) => `<li>${esc(n)}</li>`).join('');
+  $('mpBtn').hidden = !single;
+  if (single) $('mpBtn').href = 'https://www.mountainproject.com/search?q=' + encodeURIComponent(single.name + ' ' + app.area.name);
 }
 
 let gpsTick = 0;
 function updateGps() {
-  if (++gpsTick % 30) return;
-  const p = state.pos;
-  if (!p) return;
-  const d = distM(p, state.area);
-  $('gps').textContent = d < 1000 ? Math.round(d) + ' m from ' + state.area.name : (d / 1000).toFixed(1) + ' km away';
-  const a = state.anchors[0];
-  if (a && a.lat != null && distM(p, a) > MOVE_WARN_M) banner('You’ve moved since calibrating. Re-aim at a known route and tap “This is…”.', true);
-  else if (bannerSticky) banner(null);
+  if (++gpsTick % 30 || !app.pos) return;
+  const d = distM(app.pos, app.area);
+  $('gps').textContent = (d < 1000 ? Math.round(d) + ' m' : (d / 1000).toFixed(1) + ' km') + ' from ' + app.area.name + ` (±${Math.round(app.pos.acc)} m)`;
 }
 
-let bannerSticky = false;
-function banner(msg, sticky) {
-  bannerSticky = !!(msg && sticky);
+let bannerTimer;
+function banner(msg, ms) {
+  clearTimeout(bannerTimer);
   $('banner').hidden = !msg;
   if (msg) $('banner').textContent = msg;
+  if (msg && ms) bannerTimer = setTimeout(() => banner(null), ms);
 }
 
 // ---------- route picker ----------
-function openPicker() {
+let pickCb = null;
+function openPicker(title, nearLr, cb) {
+  pickCb = cb;
+  $('pickTitle').textContent = title;
   $('picker').hidden = false;
   $('search').value = '';
-  renderList('');
-  // scroll near the current guess
+  renderList('', nearLr);
   const near = $('routeList').querySelector('.near');
   if (near) near.scrollIntoView({ block: 'center' });
 }
-function renderList(q) {
+function renderList(q, nearLr = -99) {
   q = q.trim().toLowerCase();
-  const near = state.current ? state.current.lr : -99;
-  $('routeList').innerHTML = state.routes
+  $('routeList').innerHTML = app.routes
     .filter((r) => !q || r.name.toLowerCase().includes(q) || (r.grade || '').toLowerCase().includes(q))
-    .map((r) => `<li data-lr="${r.lr}" class="${Math.abs(r.lr - near) <= 2 ? 'near' : ''}"><span class="n">${r.lr + 1}</span><span>${esc(r.name)}</span><span class="g">${esc(r.grade || '')}</span></li>`)
+    .map((r) => `<li data-lr="${r.lr}" class="${Math.abs(r.lr - nearLr) <= 2 ? 'near' : ''}"><span class="n">${r.lr + 1}</span><span>${esc(r.name)}</span><span class="g">${esc(r.grade || '')}</span></li>`)
     .join('');
 }
 
-// ---------- photos (stored on the phone, for building an image library later) ----------
-function db() {
-  return new Promise((res, rej) => {
-    const q = indexedDB.open('cragcam', 1);
-    q.onupgradeneeded = () => q.result.createObjectStore('photos', { autoIncrement: true });
-    q.onsuccess = () => res(q.result);
-    q.onerror = () => rej(q.error);
+function tagRoute() {
+  if (sense.az == null) return;
+  const az = sense.az, jitter = sense.jitter; // freeze the direction at the moment of tapping
+  if (jitter > 1.5) return banner('Hold the phone steady on the route, then tap “Tag route”.', 3000);
+  const near = app.verdict?.route?.lr ?? app.verdict?.candidates?.[0]?.lr;
+  openPicker('Which route is exactly under the crosshair? Only tag a route you are certain of.', near, (route) => {
+    const res = app.calib.addAnchor(route, az, app.pos, sense.compassOffset);
+    banner(res.msg, res.ok ? 4000 : 12000);
+    save();
   });
 }
-async function savePhoto() {
-  const v = $('cam'), r = state.current;
-  if (!r || !v.videoWidth) { banner('No camera image to save.'); setTimeout(() => banner(null), 2500); return; }
-  const c = $('grab');
-  c.width = v.videoWidth; c.height = v.videoHeight;
-  c.getContext('2d').drawImage(v, 0, 0);
-  const blob = await new Promise((ok) => c.toBlob(ok, 'image/jpeg', 0.85));
-  const d = await db();
-  d.transaction('photos', 'readwrite').objectStore('photos').add({
-    routeId: r.id, route: r.name, grade: r.grade, area: state.area.name,
-    heading: state.heading, lat: state.pos?.lat, lng: state.pos?.lng, time: new Date().toISOString(), blob,
-  });
-  banner('Saved photo of ' + r.name);
-  setTimeout(() => banner(null), 2000);
-}
-async function allPhotos() {
-  const d = await db();
-  return new Promise((ok) => {
-    const q = d.transaction('photos').objectStore('photos').getAll();
-    q.onsuccess = () => ok(q.result);
+
+// ---------- topos ----------
+let editor;
+async function makeTopo() {
+  const v = $('cam');
+  if (!v.videoWidth) return banner('The camera is needed to make a topo.', 3000);
+  const s = Math.min(1, 1600 / Math.max(v.videoWidth, v.videoHeight));
+  const c = document.createElement('canvas');
+  c.width = Math.round(v.videoWidth * s); c.height = Math.round(v.videoHeight * s);
+  c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+  const blob = await new Promise((ok) => c.toBlob(ok, 'image/jpeg', 0.9));
+  editor.open(blob, { area: app.area.name, lat: app.pos?.lat, lng: app.pos?.lng, suggestLr: app.verdict?.route?.lr }, async (t) => {
+    app.topos.push(t);
+    app.matcher.start();
+    await app.matcher.addTopo(t);
+    banner(`Topo saved with ${t.routes.length} route line${t.routes.length > 1 ? 's' : ''}. Point at the wall to see it matched.`, 5000);
   });
 }
-async function exportPhotos() {
-  const list = await allPhotos();
-  if (!list.length) return alert('No saved photos yet.');
-  for (const p of list) {
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(p.blob);
-    a.download = `${p.area}_${p.route}_${p.time.slice(0, 19)}.jpg`.replace(/[^\w.-]+/g, '_');
-    a.click();
+
+async function loadTopos() {
+  app.topos = (await listTopos()).filter((t) => t.area === app.area.name);
+  if (app.topos.length) {
+    app.matcher.start();
+    for (const t of app.topos) await app.matcher.addTopo(t);
   }
 }
 
+function updateMatchInfo() {
+  const m = app.matcher;
+  const s = { off: app.topos.length ? '' : 'No topos yet.', loading: 'Loading image matcher (≈10 MB, first time only)…', ready: 'Image matcher ready.', failed: 'Image matcher failed to load: ' + (m.error || '') }[m.state];
+  $('matchInfo').textContent = s;
+  $('mstat').textContent = m.state === 'loading' ? 'loading matcher…' : m.state === 'failed' ? 'matcher failed' : '';
+  $('topoList').innerHTML = app.topos.map((t) => {
+    const f = m.topoInfo.get(t.id)?.features;
+    const weak = f != null && f < 300 ? ' · ⚠ low detail, may not match well' : '';
+    return `<li data-id="${t.id}"><span>${esc(t.name)}<br><small class="muted">${t.routes.length} lines · ${t.source === 'bundled' ? 'built-in' : 'on this phone'}${f != null ? ' · ' + f + ' features' : ''}${weak}</small></span>` +
+      `<button data-act="export" class="btn">Share</button>${t.source === 'bundled' ? '' : '<button data-act="delete" class="btn">Delete</button>'}</li>`;
+  }).join('');
+}
+
 // ---------- settings ----------
-async function openSettings() {
-  const s = state.settings;
-  $('fov').value = s.fov; $('fovVal').textContent = s.fov;
-  $('spacing').value = s.spacing; $('spVal').textContent = s.spacing;
-  const a = state.anchors;
+function openSettings() {
+  $('fov').value = app.settings.fov; $('fovVal').textContent = app.settings.fov;
+  const a = app.calib.anchors;
   $('calInfo').textContent = a.length
-    ? 'Calibrated on: ' + a.map((x) => state.routes.find((r) => r.lr === x.lr)?.name).join(' and ')
-    : 'Not calibrated yet.';
-  $('photoInfo').textContent = 'Photos saved on this phone: ' + (await allPhotos()).length;
+    ? `Tagged: ${a.map((x) => app.byLr.get(x.lr)?.name).join(', ')}${app.calib.verified ? '' : ' (restored, not yet re-checked)'}`
+    : 'No routes tagged yet.';
+  updateMatchInfo();
   $('settings').hidden = false;
 }
 
@@ -312,59 +382,74 @@ function wire() {
   $('startBtn').onclick = async () => {
     $('start').hidden = true;
     $('live').hidden = false;
-    await startSensors();
+    await startSensors((m) => banner(m));
     startCamera();
-    setCurrent(null);
+    navigator.geolocation?.watchPosition(
+      (p) => (app.pos = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy }),
+      () => ($('gps').textContent = 'no GPS'),
+      { enableHighAccuracy: true, maximumAge: 5000 });
+    // restore last calibration once the compass has settled
+    setTimeout(() => { app.calib.restore(loadSaved().calib, sense.compassOffset); }, 1200);
     requestAnimationFrame(frame);
   };
-  $('fixBtn').onclick = openPicker;
+  $('tagBtn').onclick = tagRoute;
+  $('topoBtn').onclick = makeTopo;
   $('pickClose').onclick = () => ($('picker').hidden = true);
   $('search').oninput = (e) => renderList(e.target.value);
   $('routeList').onclick = (e) => {
     const li = e.target.closest('li');
     if (!li) return;
-    addAnchor(state.routes.find((r) => r.lr === +li.dataset.lr));
     $('picker').hidden = true;
-    banner(null);
+    pickCb?.(app.byLr.get(+li.dataset.lr));
   };
-  $('snapBtn').onclick = savePhoto;
   $('menuBtn').onclick = openSettings;
   $('setClose').onclick = () => ($('settings').hidden = true);
-  $('fov').oninput = (e) => { state.settings.fov = +e.target.value; $('fovVal').textContent = e.target.value; save(); };
-  $('spacing').oninput = (e) => { state.settings.spacing = +e.target.value; $('spVal').textContent = e.target.value; save(); };
-  $('resetCal').onclick = () => { state.anchors = []; save(); setCurrent(null); openSettings(); };
-  $('exportPhotos').onclick = exportPhotos;
+  $('fov').oninput = (e) => { app.settings.fov = +e.target.value; $('fovVal').textContent = e.target.value; save(); };
+  $('resetCal').onclick = () => { app.calib.reset(); save(); openSettings(); };
+  $('topoList').onclick = async (e) => {
+    const b = e.target.closest('button'); if (!b) return;
+    const t = app.topos.find((x) => x.id === b.closest('li').dataset.id);
+    if (b.dataset.act === 'export') exportTopo(t);
+    if (b.dataset.act === 'delete' && confirm(`Delete topo “${t.name}” from this phone?`)) {
+      await deleteTopo(t.id);
+      app.topos = app.topos.filter((x) => x !== t);
+      app.matcher.removeTopo(t.id);
+      updateMatchInfo();
+    }
+  };
+  $('importTopo').onchange = async (e) => {
+    try {
+      const t = await importTopo(e.target.files[0]);
+      if (t.area !== app.area.name) banner(`That topo is for ${t.area}, not ${app.area.name}.`, 5000);
+      else { app.topos.push(t); app.matcher.start(); await app.matcher.addTopo(t); updateMatchInfo(); }
+    } catch (err) { banner('Could not import: ' + err.message, 5000); }
+    e.target.value = '';
+  };
+  editor = new TopoEditor($('editor'), (near, cb) => openPicker('Which route are you drawing?', near, cb));
 
-  // desktop simulation: arrow keys / drag to turn
+  // desktop: arrow keys / drag to turn
   addEventListener('keydown', (e) => {
-    if (!state.simulated || !$('picker').hidden) return;
+    if (!sense.simulated || !$('picker').hidden) return;
     const step = e.shiftKey ? 5 : 0.5;
-    if (e.key === 'ArrowLeft') setSim(state.heading - step);
-    if (e.key === 'ArrowRight') setSim(state.heading + step);
+    if (e.key === 'ArrowLeft') setSimulated(sense.az - step);
+    if (e.key === 'ArrowRight') setSimulated(sense.az + step);
   });
   let dragX = null;
-  addEventListener('pointerdown', (e) => { if (state.simulated && (e.target === $('cam') || e.target === document.body)) dragX = e.clientX; });
-  addEventListener('pointermove', (e) => {
-    if (dragX == null) return;
-    setSim(state.heading - (e.clientX - dragX) / (innerWidth / state.settings.fov));
-    dragX = e.clientX;
-  });
+  addEventListener('pointerdown', (e) => { if (sense.simulated && (e.target === $('cam') || e.target === document.body)) dragX = e.clientX; });
+  addEventListener('pointermove', (e) => { if (dragX != null) { setSimulated(sense.az - (e.clientX - dragX) / pxPerDeg()); dragX = e.clientX; } });
   addEventListener('pointerup', () => (dragX = null));
-}
-function setSim(h) {
-  state.heading = norm(h);
-  const r = (state.heading * Math.PI) / 180;
-  sx = Math.cos(r); sy = Math.sin(r);
 }
 
 async function init() {
-  load();
+  Object.assign(app.settings, loadSaved().settings || {});
   wire();
   const data = await fetch('data/cactus-cliff.json').then((r) => r.json());
-  state.area = { name: data.area, lat: data.lat, lng: data.lng };
-  state.routes = data.routes;
+  app.area = { name: data.area, lat: data.lat, lng: data.lng };
+  app.routes = data.routes;
+  app.byLr = new Map(app.routes.map((r) => [r.lr, r]));
   buildLabels();
   $('areaName').textContent = data.path + ' · ' + data.routes.length + ' routes';
+  await loadTopos();
   $('startBtn').disabled = false;
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js');
 }
