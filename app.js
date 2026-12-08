@@ -329,15 +329,42 @@ function tagRoute() {
 
 // ---------- topos ----------
 let editor;
-async function makeTopo() {
-  const v = $('cam');
-  if (!v.videoWidth) return banner('The camera is needed to make a topo.', 3000);
-  const s = Math.min(1, 1600 / Math.max(v.videoWidth, v.videoHeight));
+// Any image source → upright JPEG, at most 1600 px on the long side.
+async function normalise(src, w, h) {
+  const s = Math.min(1, 1600 / Math.max(w, h));
   const c = document.createElement('canvas');
-  c.width = Math.round(v.videoWidth * s); c.height = Math.round(v.videoHeight * s);
-  c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
-  const blob = await new Promise((ok) => c.toBlob(ok, 'image/jpeg', 0.9));
-  editor.open(blob, { area: app.area.name, lat: app.pos?.lat, lng: app.pos?.lng, suggestLr: app.verdict?.route?.lr }, async (t) => {
+  c.width = Math.round(w * s); c.height = Math.round(h * s);
+  const g = c.getContext('2d');
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(src, 0, 0, c.width, c.height);
+  return new Promise((ok) => c.toBlob(ok, 'image/jpeg', 0.9));
+}
+
+async function topoFromCamera() {
+  $('topoSrc').hidden = true;
+  const v = $('cam');
+  if (!v.videoWidth) return banner('The camera isn’t available. Choose a photo instead.', 4000);
+  openEditor(await normalise(v, v.videoWidth, v.videoHeight));
+}
+
+async function topoFromFile(file) {
+  $('topoSrc').hidden = true;
+  if (!file) return;
+  try {
+    const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' }); // honour phone rotation
+    if (Math.min(bmp.width, bmp.height) < 480) banner('That photo is quite small; matching works better with a full-size photo.', 5000);
+    openEditor(await normalise(bmp, bmp.width, bmp.height));
+  } catch (err) {
+    banner('Could not open that image: ' + err.message, 5000);
+  }
+}
+
+function openEditor(blob) {
+  // Tag the topo with the crag's position. Use GPS only when you're actually at the crag,
+  // so a photo imported at home still gets matched at the cliff.
+  const here = app.pos && distM(app.pos, app.area) < 1000;
+  const loc = here ? app.pos : app.area;
+  editor.open(blob, { area: app.area.name, lat: loc.lat, lng: loc.lng, suggestLr: app.verdict?.route?.lr }, async (t) => {
     app.topos.push(t);
     app.matcher.start();
     await app.matcher.addTopo(t);
@@ -393,7 +420,10 @@ function wire() {
     requestAnimationFrame(frame);
   };
   $('tagBtn').onclick = tagRoute;
-  $('topoBtn').onclick = makeTopo;
+  $('topoBtn').onclick = () => ($('topoSrc').hidden = false);
+  $('srcClose').onclick = () => ($('topoSrc').hidden = true);
+  $('srcLive').onclick = topoFromCamera;
+  $('srcFile').onchange = (e) => { topoFromFile(e.target.files[0]); e.target.value = ''; };
   $('pickClose').onclick = () => ($('picker').hidden = true);
   $('search').oninput = (e) => renderList(e.target.value);
   $('routeList').onclick = (e) => {

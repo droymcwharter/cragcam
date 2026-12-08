@@ -1,6 +1,6 @@
 // Offline support: Shelf Road has spotty signal, so cache the app, route data and the
 // image-matching library.
-const CACHE = 'cragcam-v2';
+const CACHE = 'cragcam-v3';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'manifest.json', 'icon.svg', 'cv-worker.js',
   'js/sense.js', 'js/calib.js', 'js/topo.js', 'js/match.js', 'data/cactus-cliff.json', 'data/topos/index.json'];
 const CV = 'https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js';

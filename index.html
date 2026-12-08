@@ -66,10 +66,20 @@
     <ol id="routeList"></ol>
   </section>
 
+  <!-- Where the topo photo comes from -->
+  <section id="topoSrc" class="sheet" hidden>
+    <div class="sheetHead"><h2>Make a topo</h2><button id="srcClose" class="ghost">Cancel</button></div>
+    <button id="srcLive" class="primary">Use the camera view now</button>
+    <label class="btn filebtn">Choose or take a photo<input id="srcFile" type="file" accept="image/*" hidden></label>
+    <p class="muted">Best results: a photo taken from where climbers stand to look at the wall (trail or base), at the normal 1× zoom, filled with rock. A sharp photo from the Camera app is better than the live view.</p>
+    <p class="muted">Draw only routes you are certain of, and draw every route in the photo.</p>
+  </section>
+
   <!-- Topo editor -->
   <section id="editor" class="sheet" hidden>
     <div class="sheetHead">
       <input name="topoName" placeholder="Name this topo (optional)" autocomplete="off">
+      <button data-act="fit" class="ghost">Fit</button>
       <button data-act="cancel" class="ghost">Cancel</button>
     </div>
     <p class="edStatus muted"></p>
